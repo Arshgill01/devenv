@@ -417,38 +417,244 @@ async fn test_is_running_initially_false() {
     assert!(!client.is_running().await);
 }
 
-/// Test that a process reading stdin gets EOF immediately and exits cleanly
+/// Launch: stdin is a private pipe, not a terminal, and a read does not see EOF.
 #[tokio::test(flavor = "multi_thread")]
-async fn test_stdin_closed_for_processes() {
+async fn test_stdin_open_pipe_for_processes() {
     timeout(TEST_TIMEOUT, async {
         let ctx = TestContext::new();
         let manager = ctx.create_manager();
-
-        // Script reads from stdin, then writes what it got. With stdin closed
-        // (/dev/null), `read` returns immediately with empty input.
-        let config = ProcessConfig {
-            name: "stdin-reader".to_string(),
-            exec: "bash -c 'read line; echo \"got: [$line]\"'".to_string(),
-            ..Default::default()
-        };
+        let report = ctx.temp_path().join("stdin-report");
+        let script = stdin_launch_script(&report);
 
         manager
-            .start_command(&config, None)
+            .start_command(&stdin_config("stdin-reader", &script), None)
             .await
             .expect("Failed to start");
 
-        // The process should complete and write output since stdin is /dev/null.
-        // `read` gets EOF immediately so the script finishes without hanging.
-        let stdout_log = ctx.state_dir.join("logs/stdin-reader.stdout.log");
         assert!(
-            wait_for_file_content(&stdout_log, "got: []", STARTUP_TIMEOUT).await,
-            "Process should have received empty stdin and written output"
+            wait_for_file_content(&report, "blocked", STARTUP_TIMEOUT).await,
+            "a read on stdin should block instead of returning EOF, report: {}",
+            read_lossy(&report).await
         );
+        let report_text = tokio::fs::read_to_string(&report).await.unwrap();
+        assert!(
+            report_text.contains("not-tty"),
+            "stdin must not be a terminal: {report_text}"
+        );
+        assert!(
+            report_text.contains("one-end"),
+            "the child must not inherit the write end: {report_text}"
+        );
+        let child_stdin = field(&report_text, "link");
+        if let Ok(parent_stdin) = std::fs::read_link("/proc/self/fd/0") {
+            assert_ne!(
+                child_stdin,
+                parent_stdin.to_string_lossy(),
+                "process stdin must not be the manager's stdin"
+            );
+        }
 
-        manager.stop_all().await.expect("Failed to stop all");
+        manager.stop("stdin-reader").await.expect("Failed to stop");
     })
     .await
     .expect("Test timed out");
+}
+
+/// Restart installs a new pipe and reaps the previous process.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stdin_pipe_is_fresh_on_restart() {
+    timeout(TEST_TIMEOUT, async {
+        let ctx = TestContext::new();
+        let manager = ctx.create_manager();
+        let report = ctx.temp_path().join("restart-report");
+        let script = stdin_hold_script(&report);
+
+        manager
+            .start_command(&stdin_config("stdin-restart", &script), None)
+            .await
+            .expect("Failed to start");
+        assert!(
+            wait_for_file_content(&report, "holding", STARTUP_TIMEOUT).await,
+            "first process should record its pipe, report: {}",
+            read_lossy(&report).await
+        );
+        let first = tokio::fs::read_to_string(&report).await.unwrap();
+        let first_link = field(&first, "link");
+        let first_pid = field(&first, "pid");
+
+        manager
+            .restart("stdin-restart")
+            .await
+            .expect("Failed to restart");
+
+        let replaced = wait_for_condition(
+            || {
+                let report = report.clone();
+                let first_link = first_link.clone();
+                async move {
+                    tokio::fs::read_to_string(&report).await.is_ok_and(|text| {
+                        text.contains("holding")
+                            && field(&text, "link") != first_link
+                            && !field(&text, "link").is_empty()
+                    })
+                }
+            },
+            STARTUP_TIMEOUT,
+        )
+        .await;
+        assert!(replaced, "restart should publish a new stdin pipe");
+        assert!(
+            process_reaped(first_pid.parse().expect("pid")),
+            "the previous process must be reaped, not left as a zombie"
+        );
+
+        manager.stop("stdin-restart").await.expect("Failed to stop");
+    })
+    .await
+    .expect("Test timed out");
+}
+
+/// Shutdown closes the write end and reaps the child.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_stdin_pipe_closed_on_shutdown() {
+    timeout(TEST_TIMEOUT, async {
+        let ctx = TestContext::new();
+        let manager = ctx.create_manager();
+        let report = ctx.temp_path().join("shutdown-report");
+        let script = stdin_hold_script(&report);
+
+        manager
+            .start_command(&stdin_config("stdin-shutdown", &script), None)
+            .await
+            .expect("Failed to start");
+        assert!(
+            wait_for_file_content(&report, "holding", STARTUP_TIMEOUT).await,
+            "process should be running with stdin open, report: {}",
+            read_lossy(&report).await
+        );
+        let text = tokio::fs::read_to_string(&report).await.unwrap();
+        let link = field(&text, "link");
+        let pid: i32 = field(&text, "pid").parse().expect("pid");
+        assert!(pipe_still_open(&link), "manager should hold the write end");
+
+        manager
+            .stop("stdin-shutdown")
+            .await
+            .expect("Failed to stop");
+        assert!(
+            process_reaped(pid),
+            "stopped process must be reaped, not left as a zombie"
+        );
+        assert!(
+            !pipe_still_open(&link),
+            "the stdin write end must be closed after shutdown"
+        );
+    })
+    .await
+    .expect("Test timed out");
+}
+
+fn stdin_config(name: &str, script: &str) -> ProcessConfig {
+    ProcessConfig {
+        name: name.to_string(),
+        exec: script.to_string(),
+        restart: RestartConfig {
+            on: RestartPolicy::Never,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+/// Check the pipe, then time out a read. EOF returns immediately; a live pipe does not.
+fn stdin_launch_script(report: &std::path::Path) -> String {
+    let report = shell_quote(&report.display().to_string());
+    format!(
+        r#"report={report}
+if [ -t 0 ]; then printf 'tty\n' > "$report"; exit 1; fi
+printf 'not-tty\n' > "$report"
+if [ ! -p /dev/fd/0 ]; then printf 'not-pipe\n' >> "$report"; exit 1; fi
+link=$(readlink /proc/self/fd/0 2>/dev/null || readlink /dev/fd/0)
+printf 'link:%s\n' "$link" >> "$report"
+if [ -d /proc/self/fd ]; then
+  ends=0
+  for fd in /proc/self/fd/*; do
+    if [ "$(readlink "$fd" 2>/dev/null || true)" = "$link" ]; then
+      ends=$((ends + 1))
+    fi
+  done
+  if [ "$ends" -eq 1 ]; then
+    printf 'one-end\n' >> "$report"
+  else
+    printf 'ends:%s\n' "$ends" >> "$report"
+    exit 1
+  fi
+else
+  printf 'one-end\n' >> "$report"
+fi
+if read -t 0.05 line; then
+  printf 'data:[%s]\n' "$line" >> "$report"
+else
+  status=$?
+  if [ "$status" -gt 128 ]; then
+    printf 'blocked\n' >> "$report"
+  else
+    printf 'eof:%s\n' "$status" >> "$report"
+  fi
+fi
+exec sleep 3600
+"#
+    )
+}
+
+/// Record the pipe and block. Restart compares the link; shutdown closes it.
+fn stdin_hold_script(report: &std::path::Path) -> String {
+    let report = shell_quote(&report.display().to_string());
+    format!(
+        r#"report={report}
+link=$(readlink /proc/self/fd/0 2>/dev/null || readlink /dev/fd/0)
+printf 'link:%s\npid:%s\nholding\n' "$link" $$ > "$report"
+exec sleep 3600
+"#
+    )
+}
+
+fn shell_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn field(report: &str, key: &str) -> String {
+    report
+        .lines()
+        .find_map(|line| line.strip_prefix(&format!("{key}:")))
+        .unwrap_or("")
+        .to_string()
+}
+
+async fn read_lossy(path: &std::path::Path) -> String {
+    tokio::fs::read_to_string(path)
+        .await
+        .unwrap_or_else(|_| "<missing>".to_string())
+}
+
+/// `true` when the pid is gone, including no zombie entry.
+fn process_reaped(pid: i32) -> bool {
+    if std::path::Path::new("/proc").is_dir() {
+        return !std::path::Path::new(&format!("/proc/{pid}")).exists();
+    }
+    !std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn pipe_still_open(link: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        std::fs::read_link(entry.path()).is_ok_and(|target| target.to_string_lossy() == link)
+    })
 }
 
 /// Test that stopping a process also kills its child processes.

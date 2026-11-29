@@ -1589,7 +1589,6 @@ impl ProcessRunner {
                 if let Some(ref cwd) = spawn_cwd {
                     cmd.current_dir(cwd);
                 }
-                cmd.stdin(std::process::Stdio::null());
                 cmd.stdout(
                     crate::command::open_log_file(&spawn_stdout)
                         .map(std::process::Stdio::from)
@@ -1606,6 +1605,10 @@ impl ProcessRunner {
                     cmd.env(key, value);
                 });
 
+                // Hold an open stdin pipe for the life of the child. `/dev/null`
+                // makes programs such as `tailwindcss --watch` see EOF and exit.
+                // The pipe is not a terminal, and nothing is ever written to it.
+                command_wrap.wrap(crate::stdin_pipe::StdinPipe::default());
                 command_wrap.wrap(registration.clone());
                 if let Some(ref fds) = process_setup {
                     command_wrap.wrap(ProcessSetupWrapper::socket_activation(fds.clone()));

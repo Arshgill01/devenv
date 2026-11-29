@@ -53,6 +53,7 @@ mod process_guardian;
 pub mod process_scope;
 pub mod pty;
 pub mod socket_activation;
+mod stdin_pipe;
 pub mod supervisor;
 pub mod supervisor_state;
 
